@@ -34,7 +34,7 @@ You need Windows 10 or 11, or macOS 15 on Apple silicon.
 
 The apps are not signed, so the system warns you the first time. On Windows, choose *More info > Run anyway*. On macOS, allow the app in *System Settings > Privacy & Security*.
 
-These two versions are new. The Windows app passes its tests on GitHub's machines but is not yet in daily use. **The macOS app has not been built or tested yet**, because GitHub has had no Mac available for it; until then, `clipscrub-macos` is missing from the downloads.
+These two versions are new. The Windows app passes its tests on GitHub's machines but is not yet in daily use. **The macOS app is not ready yet.** Its first test on a Mac found a bug in auto mode. The fix still has to be confirmed on a Mac, and GitHub rarely has one available; until then, `clipscrub-macos` is missing from the downloads.
 
 ### Linux
 
