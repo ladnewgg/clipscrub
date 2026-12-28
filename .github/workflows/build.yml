@@ -21,6 +21,7 @@ jobs:
           - {os: ubuntu-24.04, name: linux, archive: linux-x86_64.tar.gz}
           - {os: windows-2022, name: windows, archive: windows-x86_64.zip}
           - {os: macos-15, name: macos, archive: macos-arm64.tar.gz}
+          - {os: macos-26, name: macos-26, archive: macos-arm64.tar.gz}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
