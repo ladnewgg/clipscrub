@@ -1,0 +1,6 @@
+/build/
+/dist/
+__pycache__/
+.~lock.*
+# Made up, but it looks real enough to set off secret scanners; samples/make_samples.py writes it.
+/samples/fake-secrets.txt

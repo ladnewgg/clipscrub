@@ -1,0 +1,156 @@
+namespace clipscrub
+
+priv fn known(s: str) -> str { clean(s, .Known, []).bytes.to_str() ?? "<bad utf8>" }
+priv fn guess(s: str) -> str { clean(s, .Guess, []).bytes.to_str() ?? "<bad utf8>" }
+
+// Fixtures are glued together so that secret scanners do not flag this file.
+const BODY: str = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+
+test "prefixed tokens" {
+    for r in RULES {
+        assert known("x ${r.prefix}$BODY$BODY y") == "x [REDACTED:${r.label}] y"
+    }
+    assert known("AKIA${"IOSFODNN7EXAMPLE"}") == "[REDACTED:aws-key-id]"
+    assert known("(eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.$BODY)") == "([REDACTED:jwt])"
+    assert known("bot 123456789:AA${"HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1"} ok") == "bot [REDACTED:telegram-token] ok"
+}
+
+test "words that only look like tokens stay" {
+    for s in ["sk-learn-is-a-nice-python-library-name", "task-sk-1", "npm_config_registry", "key-value", "AKIA is a prefix"] {
+        assert known(s) == s
+    }
+}
+
+test "private keys" {
+    let key = "-----BEGIN OPENSSH ${"PRIVATE KEY"}-----\nabc\ndef\n-----END OPENSSH PRIVATE KEY-----"
+    assert known("a\n$key\nb") == "a\n[REDACTED:private-key]\nb"
+    assert known("-----BEGIN ${"PRIVATE KEY"}-----\nabc") == "[REDACTED:private-key]"
+    let cert = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----"
+    assert known(cert) == cert
+}
+
+test "named values keep their name" {
+    assert known("DB_PASSWORD=hunter2!") == "DB_PASSWORD=[REDACTED:password]"
+    assert known("export API_KEY='abc def'") == "export API_KEY='[REDACTED:secret]'"
+    assert known("{\"password\": \"a\\\"b,c\", \"user\": \"gwen\"}") == "{\"password\": \"[REDACTED:password]\", \"user\": \"gwen\"}"
+    assert known("{\\\"token\\\":\\\"abcd1234\\\"}") == "{\\\"token\\\":\\\"[REDACTED:secret]\\\"}"
+    assert known("clientSecret: abc123xyz\nid: 4") == "clientSecret: [REDACTED:secret]\nid: 4"
+    assert known("Mot de passe : azerty12") == "Mot de passe : [REDACTED:password]"
+    assert known("curl --token abcd1234 x") == "curl --token [REDACTED:secret] x"
+    assert known("Server=a;Password=p;w1&2;Database=b") == "Server=a;Password=[REDACTED:password];Database=b"
+    assert known("/cb?token=abcd1234&user=3") == "/cb?token=[REDACTED:secret]&user=3"
+    assert known("secret := \"abcd1234\"") == "secret := \"[REDACTED:secret]\""
+    assert known("PASSWORD=p@ss;w&rd,x") == "PASSWORD=[REDACTED:password]"
+}
+
+test "the specific name wins" {
+    assert known("GITHUB_TOKEN=ghp_$BODY") == "GITHUB_TOKEN=[REDACTED:github-token]"
+}
+
+test "stand-ins, code and prose stay" {
+    for s in [
+        "PASSWORD=", "password: string", "password: \"\"", "token = get_token()", "token = os.environ[\"T\"]",
+        "API_KEY=$${API_KEY}", "API_KEY=$$API_KEY", "password=****", "token: <your token>", "max_tokens: 4096",
+        "next_token: 50256", "bypass: enabled", "PWD=/home/gwen", "The password: must be long", "token::Kind",
+        "secret: null", "token: token", "a: b", "=", ":", "password", "password:", "--token", "https://example.com/a?b=c",
+    ] {
+        assert known(s) == s
+    }
+}
+
+test "urls and headers" {
+    assert known("postgres://app:s3cr3t@db:5432/x") == "postgres://app:[REDACTED:url-password]@db:5432/x"
+    assert known("https://hooks.slack.com/services/T0/B0/abc") == "https://hooks.slack.com/services/[REDACTED:webhook]"
+    assert known("Authorization: Bearer $BODY") == "Authorization: Bearer [REDACTED:bearer-token]"
+    assert known("Authorization: Basic dXNlcjpwYXNz") == "Authorization: Basic [REDACTED:basic-auth]"
+    assert known("Basic English, bearer of news") == "Basic English, bearer of news"
+    assert known("git@github.com:a/b.git http://localhost:8080/x@y") == "git@github.com:a/b.git http://localhost:8080/x@y"
+}
+
+test "cards need a valid check digit" {
+    assert known("pay 4242 4242 4242 4242 now") == "pay [REDACTED:card-number] now"
+    assert known("378282246310005") == "[REDACTED:card-number]"
+    for s in ["4242 4242 4242 4241", "1234567812345678", "2024-12-28 10:00", "+33 6 12 34 56 78"] {
+        assert known(s) == s
+    }
+}
+
+test "bare passwords only when guessing" {
+    assert known("Tr0ub4dor&3") == "Tr0ub4dor&3"
+    assert guess("Tr0ub4dor&3\n") == "[REDACTED:likely-secret]\n"
+    assert guess("DB_PASSWORD=hunter2!A") == "DB_PASSWORD=[REDACTED:password]"
+    assert guess("BUILD_ID=$BODY") == "BUILD_ID=[REDACTED:likely-secret]"
+    assert guess("use $BODY here") == "use [REDACTED:likely-secret] here"
+    for s in [
+        "hello world", "Report-2024.pdf", "/home/Gwen/A1b2C3d4E5f6G7", "getUserAccountByIdAndStatus2Handler42",
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "123e4567-e89b-12d3-a456-426614174000", "https://x.io/A1b2C3d4E5!",
+    ] {
+        assert guess(s) == s
+    }
+}
+
+test "cleaning twice changes nothing more" {
+    // Auto mode sees its own output, so this is what keeps it from looping.
+    let pieces = [
+        "password: hunter22", "TOKEN='$BODY'", "postgres://u:p4ss@h", "Bearer $BODY", "ghp_$BODY", "4242424242424242",
+        "Tr0ub4dor&3", "\\\"secret\\\": \\\"abcd1234\\\"", "é: ü", "-----BEGIN ${"PRIVATE KEY"}-----", "--password abcd1234",
+        "https://discord.com/api/webhooks/1/$BODY", ";", "=", ":", "\"", "x",
+    ]
+    for a in pieces {
+        for b in pieces {
+            for sep in ["", " ", "\n", ",", ":", "="] {
+                let once = clean("$a$sep$b", .Guess, []).bytes
+                let twice = clean(once, .Guess, [])
+                assert twice.labels.len() == 0
+                assert twice.bytes.view_of().eq(once.view_of())
+                let auto = clean("$a$sep$b", .Known, []).bytes
+                assert clean(auto, .Known, []).labels.len() == 0
+            }
+        }
+    }
+}
+
+test "any bytes are safe" {
+    let raw: Vec<u8> = [0xff, 0x00, ':', '=', 0xc3, '"', '\\']
+    for i in 0..raw.len() {
+        for j in i..raw.len() + 1 {
+            assert clean(raw.view_of()[i..j], .Guess, []).bytes.view_of().eq(raw.view_of()[i..j])
+        }
+    }
+}
+
+test "summary counts repeats" {
+    assert summary(["jwt", "password", "jwt"]) == "2 × jwt, password"
+}
+
+priv fn custom(label: str, pattern: str) -> Custom fails { regex.Refused } {
+    Custom { label: label.clone(), pattern: regex.Matcher.compile(pattern, regex.CompileOptions {})? }
+}
+
+test "custom patterns" {
+    let rules: Vec<Custom> = [custom("ticket", "ACME-[0-9]+")?, custom("name", "(?i)gwen")?]
+    let out = clean("ACME-42 for Gwen, password: hunter22", .Known, rules)
+    assert out.bytes.to_str()? == "[REDACTED:ticket] for [REDACTED:name], password: [REDACTED:password]"
+}
+
+test "custom patterns never eat their own output" {
+    for pattern in [".+", "[a-zA-Z]+", "REDACTED", "[^ ]+", "x.*", "."] {
+        let rules: Vec<Custom> = [custom("mine", pattern)?]
+        for text in ["foo bar x", "x ghp_$BODY y", "a\nb x [REDACTED:jwt] z", "[REDACTED:", "é ü"] {
+            let once = clean(text, .Guess, rules).bytes
+            assert clean(once, .Guess, rules).labels.len() == 0
+        }
+    }
+}
+
+test "more places a secret can follow" {
+    assert known("<a><db.password>hunter22</db.password></a>") == "<a><db.password>[REDACTED:password]</db.password></a>"
+    assert known("curl -u me:hunter22 x") == "curl -u me:[REDACTED:password] x"
+    assert known("h:5432:db:me:hunter22\nok") == "h:5432:db:me:[REDACTED:password]\nok"
+    for s in [
+        "[\"password\", \"token\", \"username\"]", "docker run -u 10:1000 x", "a:1:2:3:4567", "ssh -p 2222 x", "<password/>text<b>",
+        "x < y && password > limit", "ENV PATH /usr/bin", "The password for the machine is with the login desk",
+    ] {
+        assert known(s) == s
+    }
+}

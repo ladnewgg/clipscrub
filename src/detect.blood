@@ -1,0 +1,913 @@
+/// Finds secrets in raw bytes and replaces them. Pure code: no clipboard, no I/O.
+namespace clipscrub
+
+/// How eager the scan is.
+@derive(Copy, Eq)
+pub enum Level {
+    /// Only text with a recognisable shape or a telling name next to it. Used by auto mode.
+    Known
+    /// Also text that merely looks random, like a bare password. Used by click mode, which has undo.
+    Guess
+}
+
+/// One secret, as the byte range `from..to`. A lower `rank` names it when two hits overlap.
+pub struct Hit {
+    pub from: u64
+    pub to: u64
+    pub label: str
+    priv rank: u64
+}
+
+/// The cleaned bytes and what was taken out, in order.
+pub struct Cleaned {
+    pub bytes: std.bytes.Bytes
+    pub labels: Vec<str>
+}
+
+const MARK: str = "[REDACTED:"
+
+/// Tokens that announce themselves: `prefix`, then at least `min` token characters.
+priv struct Rule {
+    prefix: str
+    min: u64
+    label: str
+}
+
+const RULES: [Rule; 74] = [
+    Rule { prefix: "sk-ant-", min: 20, label: "anthropic-key" },
+    Rule { prefix: "sk-or-", min: 20, label: "openrouter-key" },
+    Rule { prefix: "sk-", min: 20, label: "openai-key" },
+    Rule { prefix: "gsk_", min: 20, label: "groq-key" },
+    Rule { prefix: "xai-", min: 20, label: "xai-key" },
+    Rule { prefix: "pplx-", min: 20, label: "perplexity-key" },
+    Rule { prefix: "nvapi-", min: 20, label: "nvidia-key" },
+    Rule { prefix: "r8_", min: 20, label: "replicate-key" },
+    Rule { prefix: "hf_", min: 20, label: "huggingface-token" },
+    Rule { prefix: "ghp_", min: 20, label: "github-token" },
+    Rule { prefix: "gho_", min: 20, label: "github-token" },
+    Rule { prefix: "ghu_", min: 20, label: "github-token" },
+    Rule { prefix: "ghs_", min: 20, label: "github-token" },
+    Rule { prefix: "ghr_", min: 20, label: "github-token" },
+    Rule { prefix: "github_pat_", min: 20, label: "github-token" },
+    Rule { prefix: "glpat-", min: 16, label: "gitlab-token" },
+    Rule { prefix: "gldt-", min: 16, label: "gitlab-token" },
+    Rule { prefix: "glrt-", min: 16, label: "gitlab-token" },
+    Rule { prefix: "ATATT", min: 30, label: "atlassian-token" },
+    Rule { prefix: "ATBB", min: 24, label: "bitbucket-token" },
+    Rule { prefix: "sk_live_", min: 16, label: "stripe-key" },
+    Rule { prefix: "sk_test_", min: 16, label: "stripe-key" },
+    Rule { prefix: "rk_live_", min: 16, label: "stripe-key" },
+    Rule { prefix: "rk_test_", min: 16, label: "stripe-key" },
+    Rule { prefix: "whsec_", min: 16, label: "webhook-secret" },
+    Rule { prefix: "sq0atp-", min: 16, label: "square-token" },
+    Rule { prefix: "sq0csp-", min: 16, label: "square-token" },
+    Rule { prefix: "shpat_", min: 20, label: "shopify-token" },
+    Rule { prefix: "shpss_", min: 20, label: "shopify-token" },
+    Rule { prefix: "xoxb-", min: 16, label: "slack-token" },
+    Rule { prefix: "xoxp-", min: 16, label: "slack-token" },
+    Rule { prefix: "xoxa-", min: 16, label: "slack-token" },
+    Rule { prefix: "xoxr-", min: 16, label: "slack-token" },
+    Rule { prefix: "xoxs-", min: 16, label: "slack-token" },
+    Rule { prefix: "xapp-", min: 16, label: "slack-token" },
+    Rule { prefix: "AIza", min: 30, label: "google-key" },
+    Rule { prefix: "ya29.", min: 20, label: "google-token" },
+    Rule { prefix: "GOCSPX-", min: 20, label: "google-secret" },
+    Rule { prefix: "npm_", min: 30, label: "npm-token" },
+    Rule { prefix: "pypi-", min: 30, label: "pypi-token" },
+    Rule { prefix: "rubygems_", min: 30, label: "rubygems-token" },
+    Rule { prefix: "dckr_pat_", min: 16, label: "docker-token" },
+    Rule { prefix: "dop_v1_", min: 30, label: "digitalocean-token" },
+    Rule { prefix: "doo_v1_", min: 30, label: "digitalocean-token" },
+    Rule { prefix: "SG.", min: 40, label: "sendgrid-key" },
+    Rule { prefix: "key-", min: 32, label: "mailgun-key" },
+    Rule { prefix: "lin_api_", min: 20, label: "linear-key" },
+    Rule { prefix: "ntn_", min: 30, label: "notion-token" },
+    Rule { prefix: "figd_", min: 20, label: "figma-token" },
+    Rule { prefix: "PMAK-", min: 30, label: "postman-key" },
+    Rule { prefix: "tskey-", min: 16, label: "tailscale-key" },
+    Rule { prefix: "hvs.", min: 20, label: "vault-token" },
+    Rule { prefix: "dp.pt.", min: 20, label: "doppler-token" },
+    Rule { prefix: "sbp_", min: 30, label: "supabase-token" },
+    Rule { prefix: "sb_secret_", min: 16, label: "supabase-key" },
+    Rule { prefix: "sntrys_", min: 20, label: "sentry-token" },
+    Rule { prefix: "sntryu_", min: 20, label: "sentry-token" },
+    Rule { prefix: "glsa_", min: 20, label: "grafana-token" },
+    Rule { prefix: "dapi", min: 32, label: "databricks-token" },
+    Rule { prefix: "pscale_tkn_", min: 20, label: "planetscale-token" },
+    Rule { prefix: "PRIVATE-TOKEN-", min: 16, label: "token" },
+    Rule { prefix: "AGE-SECRET-KEY-1", min: 30, label: "age-key" },
+    Rule { prefix: "1//0", min: 30, label: "google-token" },
+    Rule { prefix: "shpca_", min: 20, label: "shopify-token" },
+    Rule { prefix: "shppa_", min: 20, label: "shopify-token" },
+    Rule { prefix: "NRAK-", min: 20, label: "newrelic-key" },
+    Rule { prefix: "tvly-", min: 20, label: "tavily-key" },
+    Rule { prefix: "nfp_", min: 30, label: "netlify-token" },
+    Rule { prefix: "HRKU-", min: 20, label: "heroku-key" },
+    Rule { prefix: "glc_", min: 30, label: "grafana-token" },
+    Rule { prefix: "ops_eyJ", min: 40, label: "1password-token" },
+    Rule { prefix: "EAA", min: 60, label: "facebook-token" },
+    Rule { prefix: "secret_", min: 40, label: "notion-token" },
+    Rule { prefix: "sk_", min: 32, label: "api-key" },
+]
+
+/// Names whose value is a secret, lower case and without `_`, `-` or `.`. Matched at the end of a name.
+const KEY_ENDS: [str; 32] = [
+    "password", "passwd", "passphrase", "motdepasse", "pwd", "mdp",
+    "secret", "secretkeybase", "token", "apikey", "accesskey", "secretkey",
+    "privatekey", "encryptionkey", "signingkey", "masterkey", "authkey", "accountkey",
+    "credential", "credentials", "appkey", "clientkey", "servicekey", "sharedaccesskey",
+    "clientkeydata", "subscriptionkey", "functionskey", "storagekey", "passcode", "sessionid", "sessid", "amzsignature",
+]
+
+/// Values that stand in for a secret, or name a type.
+const NOT_SECRET: [str; 26] = [
+    "null", "none", "nil", "true", "false", "undefined", "string", "str", "bytes",
+    "number", "bool", "boolean", "optional", "required", "option", "text", "varchar",
+    "changeme", "example", "redacted", "hidden", "masked", "todo", "unset", "secretstr", "any",
+]
+
+/// Where code reads a secret from, rather than spelling it out.
+const CODE_ROOTS: [str; 18] = [
+    "self.", "this.", "process.env", "os.", "env.", "config.", "settings.", "req.", "request.",
+    "args.", "props.", "import.meta", "options.", "opts.", "params.", "ctx.", "state.", "secrets.",
+]
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_alnum(c: u8) -> bool { is_digit(c) || is_upper(c) || is_lower(c) }
+priv fn is_word(c: u8) -> bool { is_alnum(c) || c == '_' || c == '-' }
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_space(c: u8) -> bool { is_blank(c) || c == '\n' || c == '\r' }
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '`' }
+priv fn lower(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }
+
+/// Whether `text` sits at `at`.
+priv fn has_at(d: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > d.len() { return false }
+    for i in 0..text.len() {
+        if d[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+/// `has_at`, ignoring ASCII case; `text` is lower case.
+priv fn has_at_nocase(d: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > d.len() { return false }
+    for i in 0..text.len() {
+        if lower(d[at + i]) != text.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether a token may start at `at`: nothing word-like comes just before.
+priv fn starts_word(d: [u8], at: u64) -> bool { at == 0 || !is_word(d[at - 1]) }
+
+/// The first index from `at` whose byte is not a token character.
+priv fn word_end(d: [u8], at: u64, dots: bool) -> u64 {
+    let i = at
+    while i < d.len() && (is_word(d[i]) || (dots && d[i] == '.')) { i += 1 }
+    while i > at && d[i - 1] == '.' { i -= 1 }
+    i
+}
+
+/// Rules out plain kebab or snake words: a generated token has a digit or a capital.
+priv fn looks_generated(d: [u8]) -> bool {
+    for c in d {
+        if is_digit(c) || is_upper(c) { return true }
+    }
+    false
+}
+
+priv fn add(mut hits: Vec<Hit>, d: [u8], from: u64, to: u64, label: str, rank: u64) {
+    if to <= from || has_at(d, from, MARK) { return }
+    hits.push(Hit { from, to, label: label.clone(), rank })
+}
+
+/// `-----BEGIN ... PRIVATE KEY-----` to its END line, or to the end of the text if that is cut off.
+priv fn scan_pem(d: [u8], mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let start = d.find(at, d.len(), "-----BEGIN ")
+        if start >= d.len() { return }
+        let head = d.find(start + 11, d.len(), "-----")
+        let key = d.find(start, head, "PRIVATE KEY")
+        if head >= d.len() || key >= head || head - start > 80 {
+            at = start + 11
+            continue
+        }
+        let foot = d.find(head, d.len(), "-----END ")
+        let end = if foot >= d.len() { d.len() } else {
+            let close = d.find(foot + 9, d.len(), "-----")
+            if close >= d.len() { d.len() } else { close + 5 }
+        }
+        add(mut hits, d, start, end, "private-key", 0)
+        at = end
+    }
+}
+
+/// AWS key ids are exactly four letters and sixteen capitals or digits.
+priv fn aws_end(d: [u8], at: u64) -> u64 {
+    if !has_at(d, at, "AKIA") && !has_at(d, at, "ASIA") { return at }
+    let end = word_end(d, at, false)
+    if end - at != 20 { return at }
+    for i in at..end {
+        if !is_upper(d[i]) && !is_digit(d[i]) { return at }
+    }
+    end
+}
+
+/// Three or more base64url parts joined by dots, the first starting `eyJ` (`{"` encoded).
+priv fn jwt_end(d: [u8], at: u64) -> u64 {
+    if !has_at(d, at, "eyJ") { return at }
+    let end = word_end(d, at, true)
+    let dots: u64 = 0
+    for i in at..end {
+        if d[i] == '.' { dots += 1 }
+    }
+    if dots >= 2 && end - at >= 40 { end } else { at }
+}
+
+/// Telegram bot tokens: 8 to 10 digits, a colon, then `AA` and 33 more.
+priv fn telegram_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && is_digit(d[i]) { i += 1 }
+    if i - at < 8 || i - at > 10 || !has_at(d, i, ":AA") { return at }
+    let end = word_end(d, i + 1, false)
+    if end - i == 36 { end } else { at }
+}
+
+priv fn scan_tokens(d: [u8], mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    while at < d.len() {
+        if !is_alnum(d[at]) || !starts_word(d, at) {
+            at += 1
+            continue
+        }
+        let end = at
+        let label = ""
+        for r in RULES {
+            if has_at(d, at, r.prefix) {
+                let body = at + r.prefix.len()
+                let stop = word_end(d, body, r.prefix.ends_with("."))
+                if stop - body >= r.min && looks_generated(d[body..stop]) {
+                    end = stop
+                    label = r.label.clone()
+                    break
+                }
+            }
+        }
+        if end == at {
+            end = aws_end(d, at)
+            label = "aws-key-id"
+        }
+        if end == at {
+            end = jwt_end(d, at)
+            label = "jwt"
+        }
+        if end == at {
+            end = telegram_end(d, at)
+            label = "telegram-token"
+        }
+        add(mut hits, d, at, end, label, 1)
+        at = if end > at { end } else { at + 1 }
+    }
+}
+
+/// `scheme://user:password@host`, tokens used as the user name, and chat webhooks.
+priv fn scan_urls(d: [u8], mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let sep = d.find(at, d.len(), "://")
+        if sep >= d.len() { return }
+        let start = sep + 3
+        let colon: Option<u64> = .None
+        let host: Option<u64> = .None
+        let i = start
+        while i < d.len() {
+            let c = d[i]
+            if is_space(c) || is_quote(c) || c == '/' || c == '?' || c == '#' || c == '<' || c == '>' { break }
+            if c == ':' && colon.is_none() { colon = .Some(i) }
+            if c == '@' { host = .Some(i) }
+            i += 1
+        }
+        if host is .Some(h) {
+            if colon is .Some(c) && c < h {
+                if !is_placeholder(d[c + 1..h]) { add(mut hits, d, c + 1, h, "url-password", 2) }
+            } else {
+                if h - start >= 20 { add(mut hits, d, start, h, "url-token", 2) }
+            }
+        }
+        for hook in ["hooks.slack.com/services/", "discord.com/api/webhooks/", "discordapp.com/api/webhooks/"] {
+            if has_at(d, start, hook) {
+                let from = start + hook.len()
+                let to = from
+                while to < d.len() && (is_word(d[to]) || d[to] == '/') { to += 1 }
+                add(mut hits, d, from, to, "webhook", 2)
+            }
+        }
+        at = start
+    }
+}
+
+/// `Bearer <token>`, and `Basic <base64>` in an Authorization header.
+priv fn scan_auth(d: [u8], mut hits: Vec<Hit>) {
+    for at in 0..d.len() {
+        let c = lower(d[at])
+        if (c != 'b' && c != 't') || !starts_word(d, at) { continue }
+        if has_at_nocase(d, at, "token ") && at >= 15 && has_at_nocase(d, at - 15, "authorization: ") {
+            let end = word_end(d, at + 6, true)
+            if end - at >= 14 { add(mut hits, d, at + 6, end, "auth-token", 3) }
+            continue
+        }
+        let bearer = has_at_nocase(d, at, "bearer ")
+        if !bearer && !has_at_nocase(d, at, "basic ") { continue }
+        let from = at + (if bearer { 7 } else { 6 })
+        let to = from
+        while to < d.len() && (is_word(d[to]) || d[to] == '.' || d[to] == '~' || d[to] == '+' || d[to] == '/' || d[to] == '=') { to += 1 }
+        if !looks_generated(d[from..to]) { continue }
+        if bearer && to - from >= 16 { add(mut hits, d, from, to, "bearer-token", 3) }
+        if !bearer && to - from >= 6 {
+            let back = if at > 20 { at - 20 } else { 0 }
+            let named = false
+            for k in back..at {
+                if has_at_nocase(d, k, "authorization") { named = true }
+            }
+            if named { add(mut hits, d, from, to, "basic-auth", 3) }
+        }
+    }
+}
+
+/// Whether the name `d[from..to]` announces a secret.
+priv fn is_secret_name(d: [u8], from: u64, to: u64) -> bool {
+    let name = std.bytes.Bytes.new()
+    for i in from..to {
+        let c = d[i]
+        if c != '_' && c != '-' && c != '.' { name.push_byte(lower(c)) }
+    }
+    let n = name.view_of()
+    for end in KEY_ENDS {
+        if n.len() >= end.len() && has_at(n, n.len() - end.len(), end) { return true }
+    }
+    // `pass` alone is too common at the end of words such as `bypass`.
+    if n.len() >= 4 && has_at(n, n.len() - 4, "pass") {
+        let p = to - 4
+        return p == from || !is_alnum(d[p - 1])
+    }
+    // The signature that opens an Azure shared link.
+    if n.eq("sig") { return true }
+    // "mot de passe" is three words.
+    to >= 12 && has_at_nocase(d, to - 12, "mot de passe")
+}
+
+/// A reference, a type, a blank or a stand-in: nothing to hide.
+priv fn is_placeholder(v: [u8]) -> bool {
+    if v.len() == 0 || has_at(v, 0, MARK) { return true }
+    if v[0] == '<' || has_at(v, 0, "$${") || has_at(v, 0, "$(") || has_at(v, 0, "{{") || v[0] == '%' && v[v.len() - 1] == '%' { return true }
+    if v[0] == '$' && v.len() > 1 {
+        // $NAME is a variable; $2b$10$... is a hash.
+        let name = true
+        for c in v[1..] {
+            if !is_upper(c) && !is_digit(c) && c != '_' { name = false }
+        }
+        if name && !is_digit(v[1]) { return true }
+    }
+    for word in NOT_SECRET {
+        if v.len() == word.len() && has_at_nocase(v, 0, word) { return true }
+    }
+    // One character over and over: ****, xxxx, ....
+    for c in v {
+        if c != v[0] { return false }
+    }
+    true
+}
+
+/// An unquoted value that is code reading the secret: `get_token()`, `os.environ[..]`.
+priv fn is_code(v: [u8]) -> bool {
+    for root in CODE_ROOTS {
+        if has_at(v, 0, root) { return true }
+    }
+    if v.len() == 0 || is_digit(v[0]) { return false }
+    let i: u64 = 0
+    while i < v.len() && (is_alnum(v[i]) || v[i] == '_' || v[i] == '.') { i += 1 }
+    i > 0 && i + 1 < v.len() && v[i] == '(' && (v[v.len() - 1] == ')' || v[i + 1] == ')')
+}
+
+/// Whether another `name=` or `name:` starts at `at`, which ends the value before it.
+priv fn next_pair(d: [u8], at: u64) -> bool {
+    let i = at
+    while i < d.len() && is_blank(d[i]) { i += 1 }
+    if i < d.len() && is_quote(d[i]) { i += 1 }
+    let from = i
+    while i < d.len() && (is_word(d[i]) || d[i] == ' ' || d[i] == '.') { i += 1 }
+    if i < d.len() && is_quote(d[i]) { i += 1 }
+    i > from && i < d.len() && (d[i] == '=' || d[i] == ':')
+}
+
+/// Read the value that starts at or after `start` on this line and record it.
+priv fn take_value(d: [u8], start: u64, name: [u8], prose: bool, mut hits: Vec<Hit>) {
+    let from = start
+    while from < d.len() && is_blank(d[from]) { from += 1 }
+    if from >= d.len() { return }
+    let escaped = d[from] == '\\' && from + 1 < d.len() && is_quote(d[from + 1])
+    if escaped { from += 1 }
+    let to = from
+    let quoted = is_quote(d[from])
+    if quoted {
+        let q = d[from]
+        from += 1
+        to = from
+        while to < d.len() && d[to] != '\n' {
+            if d[to] == q { break }
+            if d[to] == '\\' {
+                if escaped { break }
+                to += 1
+            }
+            to += 1
+        }
+        if to > d.len() { to = d.len() }
+    } else {
+        while to < d.len() {
+            let c = d[to]
+            if is_space(c) || c == '"' || c == '<' { break }
+            if (c == ',' || c == ';' || c == '&') && next_pair(d, to + 1) { break }
+            to += 1
+        }
+        while to > from && (d[to - 1] == ',' || d[to - 1] == ';' || d[to - 1] == ']' || d[to - 1] == '}') { to -= 1 }
+    }
+    let v = d[from..to]
+    if v.len() < 4 || is_placeholder(v) { return }
+    if !quoted {
+        if is_code(v) || v[0] == '[' || v[0] == '{' { return }
+        // `PWD=/home/me` is a folder.
+        if name.len() >= 3 && has_at_nocase(name, name.len() - 3, "pwd") && v[0] == '/' { return }
+        // `token: token` passes a variable along.
+        if v.len() == name.len() && v.eq(name) { return }
+        // "password: must be long" is a sentence.
+        if prose {
+            let plain = true
+            for c in v {
+                if !is_lower(c) { plain = false }
+            }
+            if plain && to + 1 < d.len() && d[to] == ' ' && is_alnum(d[to + 1]) { return }
+        }
+    }
+    let token = name.len() >= 5 && has_at_nocase(name, name.len() - 5, "token")
+    let digits = true
+    for c in v {
+        if !is_digit(c) { digits = false }
+    }
+    // `next_token: 50256` is a count.
+    if token && digits && v.len() < 8 { return }
+    let pass = is_password_name(name)
+    add(mut hits, d, from, to, if pass { "password" } else { "secret" }, 4)
+}
+
+priv fn is_password_name(name: [u8]) -> bool {
+    for i in 0..name.len() {
+        if has_at_nocase(name, i, "pass") || has_at_nocase(name, i, "pwd") || has_at_nocase(name, i, "mdp") { return true }
+    }
+    false
+}
+
+/// For `name: Type = value`, where `name` ends; otherwise `end` itself.
+priv fn before_type(d: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 && (is_word(d[i - 1]) || d[i - 1] == '.') { i -= 1 }
+    if i == end || is_secret_name(d, i, end) { return end }
+    while i > 0 && is_blank(d[i - 1]) { i -= 1 }
+    if i > 1 && d[i - 1] == ':' && is_word(d[i - 2]) { i - 1 } else { end }
+}
+
+/// `NAME=value`, `"name": "value"`, `name := value`, `--name value`.
+priv fn scan_pairs(d: [u8], mut hits: Vec<Hit>) {
+    for at in 0..d.len() {
+        let c = d[at]
+        if c == '-' && has_at(d, at, "--") && (at == 0 || is_space(d[at - 1])) {
+            let end = word_end(d, at + 2, false)
+            if end > at + 2 && end < d.len() && d[end] == ' ' && is_secret_name(d, at + 2, end) {
+                take_value(d, end, d[at + 2..end], false, mut hits)
+            }
+            continue
+        }
+        if c != '=' && c != ':' { continue }
+        let next: u8 = if at + 1 < d.len() { d[at + 1] } else { 0 }
+        if c == ':' && (next == ':' || next == '=' || next == '/') { continue }
+        let end = at
+        if c == '=' && end > 0 && d[end - 1] == ':' { end -= 1 }
+        while end > 0 && is_blank(d[end - 1]) { end -= 1 }
+        if c == '=' { end = before_type(d, end) }
+        if end > 1 && d[end - 1] == ']' && is_quote(d[end - 2]) { end -= 1 }
+        if end > 0 && is_quote(d[end - 1]) { end -= 1 }
+        if end > 0 && d[end - 1] == '\\' { end -= 1 }
+        let from = end
+        while from > 0 && (is_word(d[from - 1]) || d[from - 1] == '.') { from -= 1 }
+        if from == end || !is_secret_name(d, from, end) { continue }
+        let start = at + 1
+        while start < d.len() && (d[start] == '=' || d[start] == '>') { start += 1 }
+        take_value(d, start, d[from..end], c == ':', mut hits)
+    }
+}
+
+/// Where the line holding `at` starts.
+priv fn line_start(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && d[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+/// Whether `word` comes on the same line before `at`.
+priv fn line_has(d: [u8], at: u64, word: str) -> bool {
+    let from = line_start(d, at)
+    d.find(from, at, word) < at
+}
+
+/// The end of the run of non-blank, non-quote bytes at `at`.
+priv fn run_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && !is_space(d[i]) && !is_quote(d[i]) { i += 1 }
+    i
+}
+
+/// `<password>value</password>`, and `<add key="password" value="...">`.
+priv fn scan_xml(d: [u8], mut hits: Vec<Hit>) {
+    let open: Option<u64> = .None
+    for at in 0..d.len() {
+        if d[at] == '<' { open = .Some(at) }
+        if d[at] == '>' && open is .Some(lt) {
+            open = .None
+            let end = lt + 1
+            while end < at && (is_word(d[end]) || d[end] == ':' || d[end] == '.') { end += 1 }
+            if end == lt + 1 || d[at - 1] == '/' || !is_secret_name(d, lt + 1, end) { continue }
+            let from = at + 1
+            let to = from
+            if has_at(d, from, "<![CDATA[") {
+                from += 9
+                to = d.find(from, d.len(), "]]>")
+            } else {
+                to = d.find(from, d.len(), "<")
+            }
+            while from < to && is_space(d[from]) { from += 1 }
+            while to > from && is_space(d[to - 1]) { to -= 1 }
+            if to < d.len() && to - from >= 4 && !is_placeholder(d[from..to]) {
+                add(mut hits, d, from, to, if is_password_name(d[lt + 1..end]) { "password" } else { "secret" }, 4)
+            }
+        }
+        // value="..." right after an attribute whose own value names a secret
+        if open.is_some() && starts_word(d, at) && has_at_nocase(d, at, "value=") && at + 6 < d.len() && is_quote(d[at + 6]) {
+            let end = at
+            while end > 0 && is_space(d[end - 1]) { end -= 1 }
+            if end < 2 || !is_quote(d[end - 1]) { continue }
+            end -= 1
+            let from = end
+            while from > 0 && !is_quote(d[from - 1]) && d[from - 1] != '\n' { from -= 1 }
+            if from < end && is_secret_name(d, from, end) { take_value(d, at + 6, d[from..end], false, mut hits) }
+        }
+    }
+}
+
+/// Places where a secret follows a word, with no `=` or `:` between them.
+priv fn scan_commands(d: [u8], mut hits: Vec<Hit>) {
+    for at in 0..d.len() {
+        // define('DB_PASSWORD', 'value') and other calls that name what they set
+        if d[at] == ',' && at > 1 && is_quote(d[at - 1]) {
+            let from = at - 1
+            while from > 0 && !is_quote(d[from - 1]) && d[from - 1] != '\n' { from -= 1 }
+            let to = at + 1
+            while to < d.len() && is_blank(d[to]) { to += 1 }
+            let call = from >= 2 && d[from - 2] == '('
+            if call && to < d.len() && is_quote(d[to]) && is_secret_name(d, from, at - 1) {
+                take_value(d, to, d[from..at - 1], false, mut hits)
+            }
+            continue
+        }
+        if !starts_word(d, at) { continue }
+        // IDENTIFIED BY 'x', WITH PASSWORD 'x'
+        for lead in ["identified by ", "password "] {
+            let v = at + lead.len()
+            if has_at_nocase(d, at, lead) && v < d.len() && (d[v] == '\'' || d[v] == '"') { take_value(d, v, "password", false, mut hits) }
+        }
+        if has_at_nocase(d, at, "convertto-securestring ") { take_quoted(d, at + 23, mut hits) }
+        // .netrc
+        if has_at(d, at, "password ") && at > 0 {
+            let back = if at > 300 { at - 300 } else { 0 }
+            if d.find(back, at, "machine ") < at && d.find(back, at, "login ") < at { take_value(d, at + 9, "password", false, mut hits) }
+        }
+        // ENV NAME value, setenv NAME value, set -x NAME value
+        for lead in ["ENV ", "setenv ", "set -x ", "set -gx ", "set -Ux "] {
+            if has_at(d, at, lead) {
+                let from = at + lead.len()
+                let end = word_end(d, from, false)
+                if end > from && end < d.len() && d[end] == ' ' && is_secret_name(d, from, end) {
+                    take_value(d, end, d[from..end], false, mut hits)
+                }
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < d.len() {
+        let dash = d.find(at, d.len(), " -")
+        if dash >= d.len() { break }
+        at = dash + 2
+        // curl -u name:password
+        let v = if has_at(d, dash, " -u ") { dash + 4 } else { if has_at(d, dash, " --user ") { dash + 8 } else { 0 } }
+        if v > 0 && line_has(d, dash, "curl") {
+            if v < d.len() && is_quote(d[v]) { v += 1 }
+            let end = run_end(d, v)
+            let colon = d.find_byte(v, end, ':')
+            if colon < end && end - colon > 4 && !is_placeholder(d[colon + 1..end]) { add(mut hits, d, colon + 1, end, "password", 4) }
+        }
+        // mysql -pPASSWORD, sshpass -p PASSWORD
+        if has_at(d, dash, " -p") {
+            let from = dash + 3
+            if line_has(d, dash, "sshpass") && from < d.len() && d[from] == ' ' { from += 1 } else {
+                if !line_has(d, dash, "mysql") { continue }
+            }
+            if from < d.len() && is_quote(d[from]) { from += 1 }
+            let end = run_end(d, from)
+            if end - from >= 4 && !is_placeholder(d[from..end]) { add(mut hits, d, from, end, "password", 4) }
+        }
+    }
+}
+
+priv fn take_quoted(d: [u8], at: u64, mut hits: Vec<Hit>) {
+    if at < d.len() && is_quote(d[at]) { take_value(d, at, "password", false, mut hits) }
+}
+
+/// `.pgpass` lines: host:port:database:user:password.
+priv fn scan_pgpass(d: [u8], mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let start = at
+        let end = start
+        let colons: Vec<u64> = []
+        let odd = false
+        while end < d.len() && d[end] != '\n' && d[end] != '\r' {
+            if d[end] == ':' { colons.push(end) }
+            if is_blank(d[end]) || is_quote(d[end]) || (colons.len() < 4 && d[end] == '/') { odd = true }
+            end += 1
+        }
+        at = end + 1
+        if odd || colons.len() != 4 || colons[0] == start || end - colons[3] < 5 { continue }
+        let port = colons[1] - colons[0] - 1
+        if port == 0 || port > 5 { continue }
+        let numeric = true
+        for i in colons[0] + 1..colons[1] {
+            if !is_digit(d[i]) { numeric = false }
+        }
+        let base = d[colons[1] + 1]
+        let named = colons[2] > colons[1] + 1 && colons[3] > colons[2] + 1 && !is_digit(base)
+        if (numeric || (port == 1 && d[colons[0] + 1] == '*')) && named && !is_placeholder(d[colons[3] + 1..end]) {
+            add(mut hits, d, colons[3] + 1, end, "password", 4)
+        }
+    }
+}
+
+/// A pattern the user added.
+pub struct Custom {
+    pub label: str
+    pub pattern: regex.Matcher
+}
+
+/// The user's patterns, applied around earlier replacements so that they cannot eat their own output.
+priv fn scan_custom(d: [u8], custom: [Custom], mut hits: Vec<Hit>) {
+    if custom.len() == 0 { return }
+    // The placeholders already in the text, as start and end.
+    let marks: Vec<(u64, u64)> = []
+    let at = d.find(0, d.len(), MARK)
+    while at < d.len() {
+        let end = at + MARK.len()
+        while end < d.len() && end - at < 200 && d[end] != ']' && d[end] != '\n' { end += 1 }
+        if end < d.len() && d[end] == ']' { marks.push((at, end + 1)) }
+        at = d.find(end, d.len(), MARK)
+    }
+    for c in custom {
+        let next: u64 = 0
+        let found = regex.find_all_bytes(c.pattern, d)
+        for n in 0..found.len() {
+            let s = found[n]
+            let from = s.lo
+            while next < marks.len() && marks[next].1 <= from { next += 1 }
+            let k = next
+            while k < marks.len() && marks[k].0 < s.hi {
+                if marks[k].0 > from { add_filled(mut hits, d, from, marks[k].0, c.label) }
+                from = marks[k].1
+                k += 1
+            }
+            if from < s.hi { add_filled(mut hits, d, from, s.hi, c.label) }
+        }
+    }
+}
+
+/// Add a custom hit unless it is only blanks.
+priv fn add_filled(mut hits: Vec<Hit>, d: [u8], from: u64, to: u64, label: str) {
+    for i in from..to {
+        if !is_space(d[i]) {
+            add(mut hits, d, from, to, label, 0)
+            return
+        }
+    }
+}
+
+/// Payment cards: a known issuer prefix, the usual grouping and a valid Luhn check digit.
+priv fn scan_cards(d: [u8], mut hits: Vec<Hit>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let edge = at == 0 || !(is_word(d[at - 1]) || d[at - 1] == '.')
+        if !is_digit(d[at]) || !edge {
+            at += 1
+            continue
+        }
+        let digits: Vec<u64> = []
+        let gaps: Vec<u64> = []
+        let i = at
+        let end = at
+        while i < d.len() && digits.len() < 20 {
+            if is_digit(d[i]) {
+                digits.push((d[i] - '0').to_u64())
+                end = i + 1
+            } else {
+                let sep = d[i] == ' ' || d[i] == '-'
+                if !sep || i + 1 >= d.len() || !is_digit(d[i + 1]) { break }
+                gaps.push(digits.len())
+            }
+            i += 1
+        }
+        let tail = end < d.len() && is_word(d[end])
+        if !tail && is_card(digits, gaps) { add(mut hits, d, at, end, "card-number", 5) }
+        at = end
+    }
+}
+
+priv fn is_card(n: Vec<u64>, gaps: Vec<u64>) -> bool {
+    let len = n.len()
+    if len != 15 && len != 16 { return false }
+    let two = n[0] * 10 + n[1]
+    let amex = len == 15 && (two == 34 || two == 37)
+    let other = len == 16 && (n[0] == 4 || (two >= 51 && two <= 55) || (two >= 22 && two <= 27) || two == 60 || two == 65)
+    if !amex && !other { return false }
+    for g in gaps {
+        if amex && g != 4 && g != 10 { return false }
+        if other && g % 4 != 0 { return false }
+    }
+    let sum: u64 = 0
+    for i in 0..len {
+        let x = n[len - 1 - i]
+        if i % 2 == 1 {
+            x = x * 2
+            if x > 9 { x -= 9 }
+        }
+        sum += x
+    }
+    sum % 10 == 0
+}
+
+/// Letters and digits that change class as often as random text does; words do so far less.
+priv fn is_random(d: [u8]) -> bool {
+    let up = false
+    let low = false
+    let digits: u64 = 0
+    let switches: u64 = 0
+    let last: u8 = 0
+    for c in d {
+        let class: u8 = if is_upper(c) { 1 } else { if is_lower(c) { 2 } else { if is_digit(c) { 3 } else { 4 } } }
+        if class == 1 { up = true }
+        if class == 2 { low = true }
+        if class == 3 { digits += 1 }
+        if class != last { switches += 1 }
+        last = class
+    }
+    up && low && digits >= 2 && (switches * 2 >= d.len() || d.len() >= 32 && digits >= 4 && switches * 5 >= d.len() * 2)
+}
+
+/// The whole text is one string that reads like a password.
+priv fn is_bare_password(d: [u8]) -> bool {
+    if d.len() < 8 || d.len() > 128 { return false }
+    if d[0] == '/' || d[0] == '~' || d[0] == '.' || d.find(0, d.len(), "://") < d.len() { return false }
+    let up = false
+    let low = false
+    let digit = false
+    let symbol = false
+    for c in d {
+        if is_space(c) || c > 126 { return false }
+        if is_upper(c) { up = true }
+        if is_lower(c) { low = true }
+        if is_digit(c) { digit = true }
+        if c == '!' || c == '@' || c == '#' || c == '$' || c == '%' || c == '^' || c == '&' || c == '*' || c == '+' || c == '=' || c == '?' || c == '~' { symbol = true }
+    }
+    (up && low && digit && symbol) || (d.len() >= 12 && is_random(d))
+}
+
+/// Unlabelled random strings. Only for `Level.Guess`, and after every other scan: the text as a
+/// whole is only taken for a password when nothing in it has a better explanation.
+priv fn scan_guess(d: [u8], mut hits: Vec<Hit>) {
+    let from: u64 = 0
+    let to = d.len()
+    while from < to && is_space(d[from]) { from += 1 }
+    while to > from && is_space(d[to - 1]) { to -= 1 }
+    if hits.is_empty() && !next_pair(d, from) && is_bare_password(d[from..to]) && d.find(from, to, MARK) >= to {
+        add(mut hits, d, from, to, "likely-secret", 6)
+        return
+    }
+    let at = from
+    while at < to {
+        if !is_word(d[at]) {
+            at += 1
+            continue
+        }
+        let end = at
+        let slashes: u64 = 0
+        while end < to && (is_word(d[end]) || d[end] == '+' || d[end] == '/') {
+            if d[end] == '/' { slashes += 1 }
+            end += 1
+        }
+        // Base64 padding.
+        while end < to && d[end] == '=' && end - at >= 32 { end += 1 }
+        let before: u8 = if at > 0 { d[at - 1] } else { ' ' }
+        let path = before == '/' || before == '.' || before == ':' || before == '~' || slashes * 16 > end - at
+        // Lockfile hashes such as `sha512-...` are public.
+        let hash = has_at(d, at, "sha")
+        if end - at >= 32 && !path && !hash && is_random(d[at..end]) { add(mut hits, d, at, end, "likely-secret", 6) }
+        at = end
+    }
+}
+
+/// Every secret in `d`, in order and without overlaps.
+pub fn find_secrets(d: [u8], level: Level, custom: [Custom]) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    scan_pem(d, mut hits)
+    scan_tokens(d, mut hits)
+    scan_urls(d, mut hits)
+    scan_auth(d, mut hits)
+    scan_pairs(d, mut hits)
+    scan_xml(d, mut hits)
+    scan_commands(d, mut hits)
+    scan_pgpass(d, mut hits)
+    scan_cards(d, mut hits)
+    scan_custom(d, custom, mut hits)
+    if level == .Guess { scan_guess(d, mut hits) }
+    hits.sort_by { a, b => if a.from == b.from { a.rank.cmp(b.rank) } else { a.from.cmp(b.from) } }
+    let out: Vec<Hit> = []
+    for h in hits {
+        let n = out.len()
+        if n > 0 && h.from < out[n - 1].to {
+            // Overlap: cover both, keep the more specific name.
+            if h.to > out[n - 1].to { out[n - 1].to = h.to }
+            if h.rank < out[n - 1].rank {
+                out[n - 1].rank = h.rank
+                out[n - 1].label = h.label.clone()
+            }
+        } else {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+/// `d` with each secret replaced by `[REDACTED:label]`.
+///
+/// Taking one secret out can uncover the edge of another, so this repeats until a pass finds
+/// nothing. Cleaning the result again is then a no-op, which auto mode relies on.
+pub fn clean(d: [u8], level: Level, custom: [Custom]) -> Cleaned {
+    let done = clean_once(d, level, custom)
+    let labels = done.labels.clone()
+    for _ in 0..50 {
+        if done.labels.is_empty() { break }
+        done = clean_once(done.bytes, level, custom)
+        for l in done.labels { labels.push(l.clone()) }
+    }
+    Cleaned { bytes: move done.bytes, labels: move labels }
+}
+
+priv fn clean_once(d: [u8], level: Level, custom: [Custom]) -> Cleaned {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let labels: Vec<str> = []
+    let at: u64 = 0
+    for h in find_secrets(d, level, custom) {
+        out.push_bytes(d[at..h.from])
+        out.push_str(MARK)
+        out.push_str(h.label)
+        out.push_byte(']')
+        labels.push(h.label.clone())
+        at = h.to
+    }
+    out.push_bytes(d[at..])
+    Cleaned { bytes: move out, labels: move labels }
+}
+
+/// "2 × github-token, password", in order of first appearance.
+pub fn summary(labels: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for l in labels {
+        if !names.contains(l) { names.push(l.clone()) }
+    }
+    let parts: Vec<str> = []
+    for n in names {
+        let count: u64 = 0
+        for l in labels {
+            if l == n { count += 1 }
+        }
+        parts.push(if count > 1 { "$count × $n" } else { n.clone() })
+    }
+    std.text.join(parts, ", ")
+}

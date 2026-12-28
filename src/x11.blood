@@ -1,0 +1,163 @@
+/// Just enough of the X11 wire protocol to be told when a selection changes owner.
+///
+/// Speaking it directly avoids both polling and a C dependency. Only local displays are supported.
+namespace clipscrub.x11
+
+/// The X server refused, hung up or sent something unexpected.
+pub struct Trouble { pub why: str }
+
+/// A connection that receives one event per change of the watched selection.
+pub linear struct Watch {
+    priv fd: std.os.Fd
+    priv event: u8
+}
+
+/// The display number in `:0`, `:0.0` or `unix:1`.
+pub fn display_number(display: str) -> str fails { Trouble } {
+    let colon = display.find(":") catch { NotFound { .. } => fail Trouble { why: "DISPLAY is not set" } }
+    let host: view str = display[0..colon]
+    if host != "" && host != "unix" { fail Trouble { why: "only local X displays are supported, not $display" } }
+    let rest: view str = display[colon + 1..]
+    let dot = rest.find(".") ?? rest.len()
+    rest[0..dot]
+}
+
+/// The magic cookie for display `number` in an Xauthority file, or nothing.
+pub fn cookie(file: [u8], number: str) -> Vec<u8> {
+    let r = std.bytes.Reader.new(file)
+    loop {
+        // family, then address, number, name and data, each with a big-endian length
+        let .Some(_) = r.u16_be() else { return [] }
+        let .Some(_) = field(mut r) else { return [] }
+        let .Some(num) = field(mut r) else { return [] }
+        let .Some(name) = field(mut r) else { return [] }
+        let .Some(data) = field(mut r) else { return [] }
+        if (num.len() == 0 || num.view_of().eq(number)) && name.view_of().eq("MIT-MAGIC-COOKIE-1") { return data }
+    }
+}
+
+priv fn field(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let .Some(n) = r.u16_be() else { return .None }
+    let .Some(d) = r.take(n.to_u64()) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d)
+    .Some(out.into_vec())
+}
+
+priv fn pad(mut b: std.bytes.Bytes) {
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+priv fn u16_at(b: std.bytes.Bytes, at: u64) -> u64 { b.byte(at).to_u64() + b.byte(at + 1).to_u64() * 256 }
+priv fn u32_at(b: std.bytes.Bytes, at: u64) -> u32 { (u16_at(b, at) + u16_at(b, at + 2) * 65536).to_u32() }
+
+/// Exactly `n` bytes from the server.
+priv fn receive(fd: std.os.Fd, n: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        if std.sys.Net.recv_upto(fd, mut b, n - b.len())? == 0 { fail Trouble { why: "the X server closed the connection" } }
+    }
+    b
+}
+
+/// The next 32-byte reply; errors become failures and events are skipped.
+priv fn reply(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    loop {
+        let b = receive(fd, 32)?
+        if b.byte(0) == 1 { return b }
+        if b.byte(0) == 0 { fail Trouble { why: "X error ${b.byte(1)}" } }
+    }
+}
+
+/// Connect and log in; answers the root window.
+priv fn handshake(fd: std.os.Fd, key: Vec<u8>) -> u32 needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let name = if key.is_empty() { "" } else { "MIT-MAGIC-COOKIE-1" }
+    let q = std.bytes.Bytes.new()
+    q.push_bytes([0x6c, 0]) // little-endian
+    q.push_u16_le(11)
+    q.push_u16_le(0)
+    q.push_u16_le(name.len().to_u16())
+    q.push_u16_le(key.len().to_u16())
+    q.push_u16_le(0)
+    q.push_str(name)
+    pad(mut q)
+    q.push_bytes(key)
+    pad(mut q)
+    std.sys.Net.send(fd, q)?
+    let head = receive(fd, 8)?
+    let body = receive(fd, u16_at(head, 6) * 4)?
+    if head.byte(0) != 1 { fail Trouble { why: "the X server refused the connection" } }
+    // Fixed part, vendor text, pixmap formats, then the first screen, which opens with its root.
+    let vendor = (u16_at(body, 16) + 3) / 4 * 4
+    let root = 32 + vendor + body.byte(21).to_u64() * 8
+    if root + 4 > body.len() { fail Trouble { why: "the X server sent a short greeting" } }
+    u32_at(body, root)
+}
+
+priv fn atom(fd: std.os.Fd, name: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let q = std.bytes.Bytes.new()
+    q.push_bytes([16, 0])
+    q.push_u16_le((2 + (name.len() + 3) / 4).to_u16())
+    q.push_u16_le(name.len().to_u16())
+    q.push_u16_le(0)
+    q.push_str(name)
+    pad(mut q)
+    std.sys.Net.send(fd, q)?
+    u32_at(reply(fd)?, 8)
+}
+
+/// Ask for an event whenever `selection` (such as `CLIPBOARD`) gets a new owner.
+priv fn subscribe(fd: std.os.Fd, key: Vec<u8>, selection: str) -> u8 needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    let root = handshake(fd, key)?
+    let sel = atom(fd, selection)?
+    let q = std.bytes.Bytes.new()
+    q.push_bytes([98, 0])
+    q.push_u16_le(4)
+    q.push_u16_le(6)
+    q.push_u16_le(0)
+    q.push_str("XFIXES")
+    pad(mut q)
+    std.sys.Net.send(fd, q)?
+    let ext = reply(fd)?
+    if ext.byte(8) == 0 { fail Trouble { why: "the X server has no XFIXES extension" } }
+    let major = ext.byte(9)
+    let hello = std.bytes.Bytes.new()
+    hello.push_bytes([major, 0])
+    hello.push_u16_le(3)
+    hello.push_u32_le(5)
+    hello.push_u32_le(0)
+    std.sys.Net.send(fd, hello)?
+    let _ = reply(fd)?
+    let select = std.bytes.Bytes.new()
+    select.push_bytes([major, 2])
+    select.push_u16_le(4)
+    select.push_u32_le(root)
+    select.push_u32_le(sel)
+    select.push_u32_le(1)
+    std.sys.Net.send(fd, select)?
+    ext.byte(10)
+}
+
+/// Start watching `selection` on `display`, using the Xauthority contents in `auth`.
+pub fn Watch.open(display: str, auth: [u8], selection: str) -> Watch needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError, Trouble } {
+    let n = display_number(display)?
+    let fd = std.sys.Unix.connect("/tmp/.X11-unix/X$n")?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let event = subscribe(fd, cookie(auth, n), selection)?
+    Watch { fd: move fd, event }
+}
+
+/// Sleep until the selection gets a new owner.
+pub fn Watch.wait(w: Watch) needs { std.sys.Net } fails { std.sys.IoError, Trouble } {
+    loop {
+        let e = receive(w.fd, 32)?
+        if e.byte(0) == 0 { fail Trouble { why: "X error ${e.byte(1)}" } }
+        // The top bit marks synthetic events. An owner of 0 means the selection was dropped.
+        if e.byte(0) & 127 == w.event && u32_at(e, 8) != 0 { return }
+    }
+}
+
+pub fn Watch.close(move w: Watch) needs { std.sys.Net } {
+    let Watch { fd, .. } = move w
+    std.sys.Net.close_quiet(move fd)
+}

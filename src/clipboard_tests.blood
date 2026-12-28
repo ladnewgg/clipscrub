@@ -1,0 +1,8 @@
+namespace clipscrub.clipboard
+
+test "only plain text is touched" {
+    assert classify("TARGETS\nUTF8_STRING\ntext/html\n").is_none()
+    assert classify("TARGETS\nimage/png\n") is .Some(Content.NotText)
+    assert classify("UTF8_STRING\nx-special/gnome-copied-files\n") is .Some(Content.NotText)
+    assert classify("UTF8_STRING\nx-kde-passwordManagerHint\n") is .Some(Content.FromPasswordManager)
+}

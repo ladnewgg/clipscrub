@@ -1,0 +1,58 @@
+/// The user's own patterns: one `name = regex` per line in the settings folder.
+namespace clipscrub
+
+pub struct Entry {
+    pub name: str
+    pub pattern: str
+}
+
+const RULES_HEADER: str = "# Your own patterns, one per line: name = regex\n"
+
+/// Lines that are blank, start with `#` or have no ` = ` are skipped.
+pub fn parse_rules(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let at = line.find(" = ") ?? line.len()
+        if at == 0 || at + 3 >= line.len() { continue }
+        out.push(Entry { name: tidy_name(line[0..at]), pattern: line[at + 3..line.len()].clone() })
+    }
+    out
+}
+
+pub fn format_rules(entries: Vec<Entry>) -> str {
+    let out = RULES_HEADER.clone()
+    for e in entries { out.push("${e.name} = ${e.pattern}\n") }
+    out
+}
+
+/// A name that is safe inside `[REDACTED:name]`.
+pub fn tidy_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(name.trim()) {
+        out.push_byte(if c < 32 || c == '[' || c == ']' || c == ':' || c == '=' || c == '#' || c == '"' || c == '\'' || c == '\\' { '-' } else { c })
+    }
+    let s = out.to_str() ?? "custom"
+    if s.is_empty() { return "custom" }
+    if s.len() > 40 { s[0..s.floor_char_boundary(40)].clone() } else { s }
+}
+
+/// Compile one pattern; `^` and `$` match at every line.
+pub fn compile_rule(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    if pattern.contains("\n") { fail regex.Refused { r#from: 0, to: 0, why: "a pattern has to fit on one line" } }
+    let m = regex.Matcher.compile("(?m)$pattern", regex.CompileOptions {})?
+    if regex.matches_empty_at(m, "", 0) {
+        fail regex.Refused { r#from: 0, to: 0, why: "this pattern also matches empty text" }
+    }
+    m
+}
+
+/// The patterns that compile. A broken line must not switch the others off.
+pub fn compile_rules(entries: Vec<Entry>) -> Vec<Custom> {
+    let out: Vec<Custom> = []
+    for e in entries {
+        let m = compile_rule(e.pattern) catch { regex.Refused { .. } => continue }
+        out.push(Custom { label: e.name.clone(), pattern: move m })
+    }
+    out
+}

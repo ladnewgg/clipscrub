@@ -1,0 +1,28 @@
+namespace clipscrub.x11
+
+test "display numbers" {
+    assert display_number(":0")? == "0"
+    assert display_number(":10.0")? == "10"
+    assert display_number("unix:1")? == "1"
+    for bad in ["", "box:0"] {
+        assert (display_number(bad) ?? "refused") == "refused"
+    }
+}
+
+test "the cookie for this display is picked" {
+    let f = std.bytes.Bytes.new()
+    for (num, key) in [("1", "aaaa"), ("0", "bbbb")] {
+        f.push_u16_be(256)
+        for part in ["host", num.clone(), "MIT-MAGIC-COOKIE-1", key.clone()] {
+            f.push_u16_be(part.len().to_u16())
+            f.push_str(part)
+        }
+    }
+    assert cookie(f, "0").view_of().eq("bbbb")
+    assert cookie(f, "1").view_of().eq("aaaa")
+    assert cookie(f, "2").is_empty()
+    // Cut off anywhere, it gives up instead of trapping.
+    for n in 0..f.len() {
+        assert cookie(f.view_range(0, n), "2").is_empty()
+    }
+}

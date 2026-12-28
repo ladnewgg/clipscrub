@@ -1,0 +1,82 @@
+/// Reading and writing X selections through `xclip`.
+///
+/// Contents only ever travel through pipes: never in arguments, never in a file.
+namespace clipscrub.clipboard
+
+/// Larger texts are left alone rather than cut short.
+pub const LIMIT: u64 = 8_000_000
+
+pub enum Content {
+    Text { bytes: Vec<u8> }
+    /// Marked by a password manager, which clears the clipboard itself.
+    FromPasswordManager
+    /// Empty, an image, copied files, or an owner that does not answer.
+    NotText
+    TooBig
+}
+
+/// Run `argv` and keep its output; `.None` when it fails or takes longer than `seconds`.
+pub fn capture(argv: Vec<str>, seconds: u64) -> Option<std.sys.BytesOutput> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = std.sys.run_bytes(cmd, LIMIT) catch {
+        std.sys.IoError { kind, .. } if kind is .TimedOut => return .None
+        _ => ?
+    }
+    if out.truncated || out.status is std.sys.Exit.Code(0) { .Some(out) } else { .None }
+}
+
+/// What `target` holds. A frozen application is given up on, not waited for.
+priv fn fetch(selection: str, target: str) -> Option<std.sys.BytesOutput> needs { std.sys.Process } fails { std.sys.IoError } {
+    capture(["xclip", "-selection", selection.clone(), "-o", "-t", target.clone()], 3)?
+}
+
+/// Decide from the offered formats alone.
+pub fn classify(targets: str) -> Option<Content> {
+    let text = false
+    for t in targets.lines() {
+        if t == "x-kde-passwordManagerHint" { return .Some(Content.FromPasswordManager) }
+        // Rewriting copied files as text would break pasting them.
+        if t == "x-special/gnome-copied-files" { return .Some(Content.NotText) }
+        if t == "UTF8_STRING" || t == "STRING" { text = true }
+    }
+    if text { .None } else { .Some(Content.NotText) }
+}
+
+pub fn read(selection: str) -> Content needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(targets) = fetch(selection, "TARGETS")? else { return Content.NotText }
+    let list = std.text.from_utf8_lossy(targets.stdout)
+    if classify(list) is .Some(c) { return c.clone() }
+    let kind = if list.contains("UTF8_STRING") { "UTF8_STRING" } else { "STRING" }
+    let .Some(out) = fetch(selection, kind)? else { return Content.NotText }
+    if out.truncated { return Content.TooBig }
+    if out.stdout.is_empty() { return Content.NotText }
+    Content.Text { bytes: out.stdout.clone() }
+}
+
+/// Replace the selection. This drops every other format too, such as the HTML copy of the text.
+pub fn write(selection: str, bytes: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    feed(["xclip", "-selection", selection.clone(), "-i"], bytes)?
+}
+
+/// Run `argv` with `input` on stdin and its output discarded. `xclip` and `setsid -f` leave a
+/// child behind and return at once.
+pub fn feed(argv: Vec<str>, input: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+    child.write_all(input) catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+    child.close_stdin()
+    let exit = std.sys.IoChild.close_exit(move child)?
+    if !(exit is std.sys.Exit.Code(0)) { fail std.sys.io(.Invalid, argv[0]) }
+}

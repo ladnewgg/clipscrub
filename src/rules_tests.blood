@@ -1,0 +1,32 @@
+namespace clipscrub
+
+test "rules survive a round trip" {
+    let e = parse_rules("# note\n\nticket = ACME-[0-9]+ = x\nbroken\n = y\na]b:c = z\n")
+    assert e.len() == 2
+    assert e[0].name == "ticket"
+    assert e[0].pattern == "ACME-[0-9]+ = x"
+    assert e[1].name == "a-b-c"
+    assert parse_rules(format_rules(e)).len() == 2
+}
+
+test "unusable patterns are refused, others still work" {
+    for bad in ["(", "[a", "a*", "x?", "a\nb"] {
+        let ok = true
+        let _ = compile_rule(bad) catch {
+            regex.Refused { .. } => {
+                ok = false
+                compile_rule("x")?
+            }
+        }
+        assert !ok
+    }
+    let rules = compile_rules(parse_rules("bad = (\nid = ^ID\\d+$\n"))
+    assert rules.len() == 1
+    assert clean("ID42\nxID42", .Known, rules).bytes.to_str()? == "[REDACTED:id]\nxID42"
+}
+
+test "names" {
+    assert tidy_name("  my key ") == "my key"
+    assert tidy_name("") == "custom"
+    assert tidy_name("ééééééééééééééééééééééééé").len() == 40
+}

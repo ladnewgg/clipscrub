@@ -1,0 +1,292 @@
+/// clipscrub: takes secrets out of the clipboard, on click or on every copy.
+namespace clipscrub
+
+const USAGE: str = """
+    clipscrub - take secrets out of the clipboard
+
+      clipscrub clean     clean what is on the clipboard now
+      clipscrub on|off    turn auto mode on or off
+      clipscrub toggle    switch auto mode
+      clipscrub status    say whether auto mode is running
+      clipscrub filter    clean stdin to stdout; --known skips guesses, --report
+                          names what was removed on stderr
+
+      clipscrub rules                     list your own patterns
+      clipscrub rules add NAME REGEX      add one
+      clipscrub rules remove NUMBER       remove one
+
+    On Windows and macOS the clipscrub window does the clipboard work, so only
+    filter and rules are available here.
+
+    Used by the desktop integration:
+      clipscrub watch     the auto mode process
+      clipscrub panel     output for the Xfce Generic Monitor plugin
+
+    """
+
+/// Where the settings and the short-lived state are.
+struct Paths {
+    /// `on` or `off`; kept across logins.
+    auto: str
+    /// The panel plugin to refresh, such as `genmon-19`.
+    panel: str
+    /// The user's own patterns.
+    rules: str
+    config: str
+    run: str
+    pid: str
+    /// Tells the watcher that the next change is an undo.
+    skip: str
+}
+
+@derive(Copy)
+struct NoHome {}
+
+priv fn paths() -> Paths needs { std.sys.Env } fails { NoHome } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    let config = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(c) { "$c/clipscrub" } else if std.os.target() is .Windows {
+        // HOME is not set there.
+        if std.sys.Env.var_non_empty("APPDATA") is .Some(a) { "$a/clipscrub" } else { fail NoHome {} }
+    } else {
+        if home is .Some(h) { "$h/.config/clipscrub" } else { fail NoHome {} }
+    }
+    // This folder is private to the user and lives in memory.
+    let run = if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(r) { "$r/clipscrub" } else { "$config/run" }
+    Paths { auto: "$config/auto", panel: "$config/panel", rules: "$config/rules", pid: "$run/pid", skip: "$run/skip", config: move config, run: move run }
+}
+
+/// The selection to work on. Tests point this at SECONDARY to leave the real clipboard alone.
+priv fn selection() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("CLIPSCRUB_SELECTION") ?? "CLIPBOARD" }
+
+priv fn auto_on(p: Paths) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(p.auto) ?? "off").trim() == "on" }
+
+priv fn read_rules(p: Paths) -> Vec<Entry> needs { std.sys.Fs } { parse_rules(std.sys.Fs.read_text(p.rules) ?? "") }
+
+/// Whether the recorded watcher is alive, and really is this program.
+priv fn watcher_alive(p: Paths) -> bool needs { std.sys.Fs } {
+    let pid = (std.sys.Fs.read_text(p.pid) ?? "").trim()
+    pid != "" && (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim() == "clipscrub"
+}
+
+/// Start this program again in the background with `args`, passing `input` through a pipe.
+priv fn background(args: Vec<str>, input: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["setsid", "-f", std.sys.Process.self_path()?]
+    for a in args { argv.push(a.clone()) }
+    clipboard.feed(argv, input)?
+}
+
+/// What a cleaning did.
+enum Outcome {
+    Removed { what: str }
+    NothingFound
+    Skipped { why: str }
+}
+
+/// Clean the selection in place and offer an undo.
+priv fn scrub(level: Level, custom: Vec<Custom>) -> Outcome needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let sel = selection()
+    match clipboard.read(sel)? {
+        .NotText => Outcome.Skipped { why: "There is no text on the clipboard" }
+        .TooBig => Outcome.Skipped { why: "The clipboard text is too large to check" }
+        .FromPasswordManager => Outcome.Skipped { why: "Copied by a password manager, which clears it itself" }
+        .Text { bytes } => {
+            let done = clean(bytes, level, custom)
+            if done.labels.is_empty() { return Outcome.NothingFound }
+            clipboard.write(sel, done.bytes)?
+            // Selecting text to copy it also puts it on the middle-click clipboard.
+            if sel == "CLIPBOARD" && clipboard.read("PRIMARY")? is .Text(p) && p.view_of().eq(bytes) {
+                clipboard.write("PRIMARY", done.bytes)?
+            }
+            let what = summary(done.labels)
+            background(["popup", "removed", what.clone()], bytes)?
+            Outcome.Removed { what }
+        }
+    }
+}
+
+/// Show a notification with one button; true when it was pressed.
+priv fn ask(title: str, body: str, button: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [
+        "notify-send", "-a", "clipscrub", "-i", "edit-clear-all", "-e", "-t", "10000", "-A", "go=$button", title.clone(), body.clone(),
+    ]
+    let .Some(out) = clipboard.capture(argv, 30)? else { return false }
+    std.text.from_utf8_lossy(out.stdout).trim() == "go"
+}
+
+/// The notification process. It alone holds the original text, in memory, until the popup closes.
+priv fn popup(kind: str, what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoHome } {
+    if kind == "removed" {
+        let original = std.sys.Stdio.read_all_bytes(clipboard.LIMIT)?
+        if ask("Secrets removed from the clipboard", what, "Undo")? {
+            let p = paths()?
+            if watcher_alive(p) { std.sys.write_text(p.skip, "")? }
+            clipboard.write(selection(), original)?
+        }
+        original.zeroize()
+    } else {
+        if ask("No secrets found", "The clipboard was left as it is.", "Clear it anyway")? { clipboard.write(selection(), "")? }
+    }
+}
+
+priv fn note(text: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["notify-send", "-a", "clipscrub", "-i", "edit-clear-all", "-e", "-t", "4000", "clipscrub", text.clone()]
+    let _ = std.sys.Process.run_status(std.sys.argv_command(argv))?
+}
+
+priv fn clean_now() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoHome } {
+    match scrub(.Guess, compile_rules(read_rules(paths()?)))? {
+        .Removed { what } => std.sys.Stdio.write_out("removed: $what\n")?
+        .NothingFound => {
+            std.sys.Stdio.write_out("no secrets found\n")?
+            background(["popup", "none", ""], "")?
+        }
+        .Skipped { why } => {
+            std.sys.Stdio.write_out("$why\n")?
+            note(why)?
+        }
+    }
+}
+
+priv fn set_auto(on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, NoHome } {
+    let p = paths()?
+    std.sys.Fs.make_dir_all(p.config)?
+    std.sys.write_text(p.auto, if on { "on\n" } else { "off\n" })?
+    if on && !watcher_alive(p) { background(["watch"], "")? }
+    let id = (std.sys.Fs.read_text(p.panel) ?? "").trim()
+    if id != "" {
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["xfce4-panel", "--plugin-event=$id:refresh:bool:true"]))?
+    }
+    std.sys.Stdio.write_out(if on { "auto mode on\n" } else { "auto mode off\n" })?
+}
+
+/// List, add or remove patterns. A list line is `ok` or the problem, the name and the pattern, split by tabs.
+priv fn edit_rules(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, NoHome, regex.Refused } {
+    let p = paths()?
+    let entries = read_rules(p)
+    let verb = args.get(1) ?? "list"
+    if verb == "list" {
+        for e in entries {
+            let state = "ok"
+            let _ = compile_rule(e.pattern) catch {
+                regex.Refused { why, .. } => {
+                    state = why.clone()
+                    compile_rule("x")?
+                }
+            }
+            std.sys.Stdio.write_out("$state\t${e.name}\t${e.pattern}\n")?
+        }
+        return 0
+    }
+    if verb == "add" && args.len() == 4 {
+        let _ = compile_rule(args[3])?
+        entries.push(Entry { name: tidy_name(args[2]), pattern: args[3].clone() })
+    } else {
+        let n = std.num.parse_u64(args.get(2) ?? "") ?? 0
+        if verb != "remove" || n == 0 || n > entries.len() {
+            std.sys.Stdio.eprintln("usage: clipscrub rules [add NAME REGEX | remove NUMBER]")
+            return 2
+        }
+        entries = [e.clone() for e in entries if e.pattern != entries[n - 1].pattern || e.name != entries[n - 1].name]
+    }
+    std.sys.Fs.make_dir_all(p.config)?
+    std.sys.Fs.write_atomic(p.rules, format_rules(entries))?
+    0
+}
+
+/// Auto mode: sleep until something is copied, clean it if auto is on, repeat.
+priv fn watch() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } fails { std.sys.IoError, NoHome, x11.Trouble } {
+    let p = paths()?
+    if watcher_alive(p) { return }
+    std.sys.Fs.make_dir_all(p.run)?
+    let auth = std.sys.Env.var_non_empty("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+    let key = std.sys.Fs.read(auth) ?? []
+    let w = x11.Watch.open(std.sys.Env.var("DISPLAY") ?? "", key, selection())?
+    defer x11.Watch.close(move w)
+    std.sys.write_text(p.pid, "${std.sys.Process.pid()}\n")?
+    // Left behind if an earlier watcher died between an undo and its event.
+    if std.sys.Fs.exists(p.skip)? { std.sys.Fs.remove(p.skip)? }
+    loop {
+        w.wait()?
+        let undo = std.sys.Fs.exists(p.skip)?
+        if undo { std.sys.Fs.remove(p.skip)? }
+        if undo || !auto_on(p) { continue }
+        // One failed read must not end auto mode.
+        let _ = scrub(.Known, compile_rules(read_rules(p))) catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("clipscrub: $path: $kind")
+                Outcome.NothingFound
+            }
+        }
+    }
+}
+
+/// One panel item: the icon cleans, the word next to it switches auto mode.
+priv fn panel_text(exe: str, on: bool) -> str {
+    let mode = if on { "auto" } else { "manual" }
+    let tip = if on { "Auto: secrets are removed as you copy" } else { "Manual: click the icon to clean the last copy" }
+    "<icon>edit-clear-all-symbolic</icon><iconclick>$exe clean</iconclick><txt> $mode </txt><txtclick>$exe toggle</txtclick><tool>$tip\nIcon: clean now. Text: switch mode.</tool>\n"
+}
+
+/// The commands that work through `xclip`, `notify-send` and the X server.
+priv fn needs_x11(verb: str) -> bool {
+    let verbs: Vec<str> = ["clean", "on", "off", "toggle", "status", "watch", "panel", "popup"]
+    verbs.contains(verb)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+    let args = std.os.args()
+    let verb = args.get(0) ?? "help"
+    if !(std.os.target() is .Linux) && needs_x11(verb) {
+        std.sys.Stdio.eprintln("clipscrub: '$verb' works through X11; use the clipscrub window here")
+        return 2
+    }
+    try {
+        if verb == "clean" { clean_now()? }
+        else if verb == "on" { set_auto(true)? }
+        else if verb == "off" { set_auto(false)? }
+        else if verb == "toggle" {
+            let p = paths()?
+            set_auto(!(auto_on(p) && watcher_alive(p)))?
+        }
+        else if verb == "status" {
+            let p = paths()?
+            std.sys.Stdio.write_out(if auto_on(p) && watcher_alive(p) { "auto\n" } else { "manual\n" })?
+        }
+        else if verb == "filter" {
+            let level = if args.contains("--known") { Level.Known } else { Level.Guess }
+            let done = clean(std.sys.Stdio.read_all_bytes(std.u64.MAX)?, level, compile_rules(read_rules(paths()?)))
+            std.sys.Stdio.write_out(done.bytes)?
+            if args.contains("--report") && !done.labels.is_empty() { std.sys.Stdio.eprintln("removed: ${summary(done.labels)}") }
+        }
+        else if verb == "rules" { return edit_rules(args)? }
+        else if verb == "watch" { watch()? }
+        else if verb == "panel" {
+            let p = paths()?
+            std.sys.Stdio.write_out(panel_text(std.sys.Process.self_path()?, auto_on(p) && watcher_alive(p)))?
+        }
+        else if verb == "popup" { popup(args.get(1) ?? "", args.get(2) ?? "")? }
+        else if verb == "help" || verb == "--help" || verb == "-h" { std.sys.Stdio.write_out(USAGE)? }
+        else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("clipscrub: $path: $kind")
+            1
+        }
+        x11.Trouble { why } => {
+            std.sys.Stdio.eprintln("clipscrub: $why")
+            1
+        }
+        regex.Refused { why, .. } => {
+            std.sys.Stdio.eprintln("Not a usable pattern: $why")
+            1
+        }
+        NoHome {} => {
+            std.sys.Stdio.eprintln("clipscrub: no home folder is set")
+            1
+        }
+    }
+}

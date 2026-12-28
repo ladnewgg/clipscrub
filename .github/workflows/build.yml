@@ -1,0 +1,93 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_VERSION: 0.0.25
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, name: linux, archive: linux-x86_64.tar.gz}
+          - {os: windows-2022, name: windows, archive: windows-x86_64.zip}
+          - {os: macos-15, name: macos, archive: macos-arm64.tar.gz}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Qt, PyInstaller and the X tools
+        run: |
+          pip install PySide6-Essentials==6.12.1 pyinstaller
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q
+            sudo apt-get install -qy xvfb xclip libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 \
+              libxcb-shape0 libxcb-xinerama0
+          fi
+      - name: Install Blood
+        run: |
+          base=https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION
+          file=blood-$BLOOD_VERSION-${{ matrix.archive }}
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 -O "$base/$file" -O "$base/SHA256SUMS.txt"
+          grep "  $file\$" SHA256SUMS.txt > sum
+          if command -v sha256sum > /dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
+          case $file in *.zip) unzip -q "$file" ;; *) tar -xzf "$file" ;; esac
+          bin=$(dirname "$(find "$PWD" -maxdepth 2 -type f \( -name blood -o -name blood.exe \) | head -1)")
+          if [ "$RUNNER_OS" = Windows ]; then bin=$(cygpath -w "$bin"); fi
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Build the program
+        run: |
+          blood --version
+          mkdir -p build
+          out=build/clipscrub; if [ "$RUNNER_OS" = Windows ]; then out=$out.exe; fi
+          blood build -o "$out"
+      - name: Test the rules
+        run: |
+          blood test
+          python samples/make_samples.py --check build/clipscrub*
+      - name: Test the window (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a tests/e2e.sh
+          xvfb-run -a python tests/ui_test.py cli --screen --shots shots
+          xvfb-run -a python tests/ui_test.py qt --screen --shots shots
+      - name: Test the window with the real clipboard
+        if: runner.os != 'Linux'
+        run: python tests/ui_test.py qt --shots shots
+      - name: Package the app
+        if: runner.os != 'Linux'
+        run: |
+          pyinstaller --noconfirm packaging/clipscrub.spec
+          if [ "$RUNNER_OS" = macOS ]; then app=dist/clipscrub.app/Contents/MacOS/clipscrub-window
+          else app=dist/clipscrub/clipscrub-window.exe; fi
+          "$app" --hidden & pid=$!
+          sleep 8
+          kill -0 $pid  # still running, so it started
+          "$app" --show  # the second start hands over and ends
+          kill $pid
+          if [ "$RUNNER_OS" = macOS ]; then (cd dist && ditto -c -k --keepParent clipscrub.app clipscrub-macos.zip); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-${{ matrix.name }}
+          path: shots/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Linux'
+        with:
+          name: clipscrub-${{ matrix.name }}
+          path: ${{ runner.os == 'macOS' && 'dist/clipscrub-macos.zip' || 'dist/clipscrub/' }}
+          if-no-files-found: error
