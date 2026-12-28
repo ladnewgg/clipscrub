@@ -109,3 +109,7 @@ Clipboard text is never written to disk or to a log. The original stays in memor
 - `src/detect.blood` has the detection rules. To add a token prefix, edit `RULES`; to add a key name, edit `KEY_ENDS`.
 - `ui/clipscrub_ui.py` is the window.
 - `ui/desktop.py` has what differs between systems.
+
+## License
+
+[MIT](LICENSE)
