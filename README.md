@@ -57,6 +57,8 @@ On Xfce, `./install.sh --panel` also adds a panel button (it needs `xfce4-genmon
 
 Start **clipscrub** from the applications menu. The window stays above the others. Drag it by any empty spot; it remembers where you left it. The sliders icon opens the settings, with the window's opacity and your patterns.
 
+![The clipscrub window, see-through over a wallpaper, with auto mode on](docs/window-transparent.png)
+
 Auto mode keeps running when you close the window. On Windows and macOS it runs in the tray or menu bar app, so quitting from there stops it. While auto mode is on, clipscrub starts when you log in.
 
 From a terminal:
