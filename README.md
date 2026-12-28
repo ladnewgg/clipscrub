@@ -29,12 +29,12 @@ After each cleaning you see which kinds of secrets were removed, and you have 10
 
 You need Windows 10 or 11, or macOS 15 on Apple silicon.
 
-1. Sign in to GitHub, open the latest successful run of the [build workflow](https://github.com/ladnewgg/clipscrub/actions/workflows/build.yml) and download `clipscrub-windows` or `clipscrub-macos`.
+1. Sign in to GitHub, open the latest run of the [build workflow](https://github.com/ladnewgg/clipscrub/actions/workflows/build.yml) and download `clipscrub-windows` or `clipscrub-macos`.
 2. Unpack it, then start `clipscrub-window.exe` or `clipscrub.app`.
 
 The apps are not signed, so the system warns you the first time. On Windows, choose *More info > Run anyway*. On macOS, allow the app in *System Settings > Privacy & Security*.
 
-These two versions are new. They are tested on GitHub's machines, not yet in daily use.
+These two versions are new. The Windows app passes its tests on GitHub's machines but is not yet in daily use. **The macOS app has not been built or tested yet**, because GitHub has had no Mac available for it; until then, `clipscrub-macos` is missing from the downloads.
 
 ### Linux
 
