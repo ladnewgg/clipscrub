@@ -200,6 +200,10 @@ def test_auto(w, desktop):
     until(lambda: w.auto.isEnabled())
     copy(SECRET)
     check("auto cleans", pasted(CLEAN), CLEAN)
+    if not cli_mode:
+        copy(SECRET)
+        desktop.refresh()  # as when the system reports the settings file late
+        check("rereading the settings misses no copy", pasted(CLEAN), CLEAN)
     copy("Tr0ub4dor&3")
     spin(1)
     check("auto does not guess", paste(), "Tr0ub4dor&3")

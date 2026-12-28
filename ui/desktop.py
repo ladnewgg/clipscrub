@@ -249,8 +249,11 @@ class QtDesktop(Desktop):
         except OSError:
             self.auto = False
         if MAC and hasattr(self, "poll"):
-            self.serial = clipboard_serial()
-            self.poll.start() if self.auto else self.poll.stop()
+            if not self.auto:
+                self.poll.stop()
+            elif not self.poll.isActive():  # a later reread must not skip a copy made just before it
+                self.serial = clipboard_serial()
+                self.poll.start()
         self.auto_changed.emit(self.auto)
 
     def set_auto(self, on):
